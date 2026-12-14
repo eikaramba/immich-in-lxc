@@ -68,6 +68,7 @@ install_build_dependency () {
     ## Install common build components
     apt-get install --no-install-recommends -y \
         autoconf \
+        automake \
         build-essential \
         ccache \
         cmake \
@@ -91,6 +92,9 @@ install_build_dependency () {
     # Install for imagick & sharp
     apt-get install --no-install-recommends -y \
         libtool \
+        libltdl-dev \
+        liblqr-1-0-dev \
+        libopenjp2-7-dev \
         libaom-dev \
         libx265-dev \
         libgif-dev \
@@ -571,7 +575,8 @@ build_libraw() {
 
     : "${LIBRAW_REVISION:=$(jq -cr '.revision' "$BASE_IMG_REPO_DIR/server/sources/libraw.json")}"
 
-    if ! needs_recompile "libraw" "$LIBRAW_REVISION"; then
+    # Check the library is really installed: a failed build used to record its revision anyway.
+    if ! needs_recompile "libraw" "$LIBRAW_REVISION" && pkg-config --exists libraw_r; then
         echo "libraw is already at revision $LIBRAW_REVISION, skipping build."
         return 0
     fi
@@ -587,11 +592,16 @@ build_libraw() {
     mkdir -p build
     cd build
 
-    ../configure
+    ../configure --disable-examples
     echo "Building libraw using $(nproc) threads"
     make -j"$(nproc)"
     make install
     ldconfig /usr/local/lib
+
+    if ! pkg-config --exists libraw_r; then
+        echo "ERROR: libraw was built but pkg-config cannot find libraw_r." >&2
+        exit 1
+    fi
 
     make clean
     cd ..
@@ -612,7 +622,7 @@ build_image_magick () {
 
     : "${IMAGEMAGICK_REVISION:=$(jq -cr '.revision' "$BASE_IMG_REPO_DIR/server/sources/imagemagick.json")}"
 
-    if ! needs_recompile "imagemagick" "$IMAGEMAGICK_REVISION"; then
+    if ! needs_recompile "imagemagick" "$IMAGEMAGICK_REVISION" && pkg-config --exists MagickCore-7.Q16HDRI; then
         echo "ImageMagick is already at revision $IMAGEMAGICK_REVISION, skipping build."
         return 0
     fi
@@ -631,6 +641,15 @@ build_image_magick () {
     ldconfig /usr/local/lib
 
     ldd "$(which magick)" | grep libraw
+    if ! pkg-config --exists MagickCore-7.Q16HDRI; then
+        echo "ERROR: ImageMagick was built but pkg-config cannot find MagickCore-7.Q16HDRI." >&2
+        exit 1
+    fi
+
+    # Same restrictive policy as the upstream Immich image (no delegates/URL/MSL coders).
+    if [ -f "$BASE_IMG_REPO_DIR/server/policy.xml" ]; then
+        install -m 644 "$BASE_IMG_REPO_DIR/server/policy.xml" /usr/local/etc/ImageMagick-7/policy.xml
+    fi
 
     make clean
 
@@ -649,7 +668,10 @@ build_libvips () {
 
     : "${LIBVIPS_REVISION:=$(jq -cr '.revision' "$BASE_IMG_REPO_DIR/server/sources/libvips.json")}"
 
-    if ! needs_recompile "libvips" "$LIBVIPS_REVISION" && compgen -G "/usr/local/lib/vips-modules-*/vips-jxl.so" > /dev/null; then
+    if ! needs_recompile "libvips" "$LIBVIPS_REVISION" \
+        && compgen -G "/usr/local/lib/vips-modules-*/vips-jxl.so" > /dev/null \
+        && compgen -G "/usr/local/lib/vips-modules-*/vips-magick.so" > /dev/null \
+        && /usr/local/bin/vips --vips-config 2>/dev/null | grep -q "RAW load with libraw.*: true"; then
         echo "libvips is already at revision $LIBVIPS_REVISION, skipping build."
         return 0
     fi
@@ -668,10 +690,12 @@ build_libvips () {
     remove_build_folder "$SOURCE"
 
     meson setup build --buildtype=release --libdir=lib -Dintrospection=disabled -Dtiff=disabled
-    if ! grep -q '^#define HAVE_LIBJXL' build/config.h; then
-        echo "ERROR: libvips was configured without libjxl (JPEG XL). Check the libjxl build." >&2
-        exit 1
-    fi
+    for feature in HAVE_LIBJXL HAVE_HEIF HAVE_LIBRAW HAVE_MAGICK7; do
+        if ! grep -q "^#define $feature" build/config.h; then
+            echo "ERROR: libvips was configured without $feature (JXL/HEIF/RAW/ImageMagick). Check the matching library build." >&2
+            exit 1
+        fi
+    done
     cd build
     ninja install
     ldconfig /usr/local/lib
