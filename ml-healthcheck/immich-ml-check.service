@@ -1,0 +1,11 @@
+[Unit]
+Description=Immich ML health check -> Uptime Kuma push
+After=immich-ml.service network-online.target
+
+[Service]
+Type=oneshot
+User=immich
+Group=immich
+SupplementaryGroups=video render
+EnvironmentFile=-/etc/immich-ml-check.env
+ExecStart=/usr/local/bin/immich-ml-check
