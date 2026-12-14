@@ -11,6 +11,10 @@ UMask=0077
 
 WorkingDirectory=/home/immich/immich/app
 EnvironmentFile=/home/immich/immich/runtime.env
+# The ML server has no auth: bind it to loopback only (orjson CVE-2026-120505/-120506).
+# Must stay here, NOT in runtime.env (immich-web sources that file and would rebind
+# the public API to [::1]:2283). App ML URL stays http://localhost:3003.
+Environment=IMMICH_HOST=::1
 ExecStart=/home/immich/immich/app/machine-learning/start.sh
 
 SyslogIdentifier=immich-machine-learning

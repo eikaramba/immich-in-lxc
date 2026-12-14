@@ -150,6 +150,32 @@ Now, when installing Immich, it will be using OpenVINO as its ML backend.
 
 
 <details>
+<summary>AMD ROCm (Proxmox, shared iGPU e.g. Strix Halo)</summary>
+
+Give the container the GPU with Proxmox's device passthrough entries, **not** hand-written
+`lxc.cgroup2.devices.allow` / `lxc.mount.entry` lines:
+
+```bash
+pct set <vmid> --dev0 /dev/dri/renderD128,gid=44,mode=0660 --dev1 /dev/kfd,gid=44,mode=0660
+```
+
+(`gid=44` = `video` inside the guest; add the `immich` user to `video` and `render`.)
+
+Why: the major number of `/dev/kfd` is assigned dynamically at boot (seen as 511, later 510).
+A raw `lxc.cgroup2.devices.allow: c 511:0 rwm` line silently stops matching after a host
+reboot. `/dev/kfd` then still *appears* in the container, but opening it fails with `EPERM`,
+HIP reports "no ROCm-capable device", and every ML request returns HTTP 500
+(`KeyError: ''` in `immich_ml/sessions/ort.py` `_amd_gpu`). Face detection, smart search and OCR
+fail quietly in the background job queue. `devN:` entries look up the device by path at
+container start, so the number can't go stale.
+
+Check: `sudo -u immich python3 -c "open('/dev/kfd','rb')"` must not raise.
+
+<br>
+</details>
+
+
+<details>
 <summary>Others</summary>
 
 Since Immich depends on ONNX runtime, it is **possible** that other hardware that is not officially supported by Immich can be used to do machine learning tasks. The idea here is that installing the dependency for the hardware following [ONNX's instruction](https://onnxruntime.ai/docs/execution-providers/#summary-of-supported-execution-providers). 
