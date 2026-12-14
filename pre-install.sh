@@ -379,7 +379,8 @@ build_jpegli () {
 
     : "${JPEGLI_REVISION:=$(jq -cr '.revision' "$BASE_IMG_REPO_DIR/server/sources/jpegli.json")}"
 
-    if ! needs_recompile "jpegli" "$JPEGLI_REVISION"; then
+    if ! needs_recompile "jpegli" "$JPEGLI_REVISION" && [ -e /usr/local/lib/libjpeg.so.62 ] \
+        && [ "$(pkg-config --variable=libdir libjpeg 2>/dev/null)" = "/usr/local/lib" ]; then
         echo "jpegli is already at revision $JPEGLI_REVISION, skipping build."
         return 0
     fi
@@ -433,6 +434,33 @@ build_jpegli () {
     cmake --install .
 
     ldconfig /usr/local/lib
+
+    # Ubuntu ships libjpeg-turbo8 (soname 8, API 80), while upstream's Debian image has
+    # libjpeg62-turbo (soname 62), so there jpegli replaces the system library at runtime.
+    # Here jpegli's v62 jpeglib.h lands in /usr/local/include, but Ubuntu's libjpeg.pc makes
+    # meson link the system /usr/lib/x86_64-linux-gnu/libjpeg.so (v8): libvips would then
+    # compile against v62 headers and link a v8 library (ABI mismatch). Shadow the .pc so
+    # headers and library both come from jpegli. Both libraries can be loaded in one process
+    # (versioned symbols LIBJPEG_6.2 vs LIBJPEG_8.0).
+    if [ "$JPEGLI_LIBJPEG_LIBRARY_SOVERSION" = "62" ]; then
+        mkdir -p /usr/local/lib/pkgconfig
+        cat > /usr/local/lib/pkgconfig/libjpeg.pc <<'PC'
+prefix=/usr/local
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: libjpeg
+Description: jpegli libjpeg-6.2 compatible library (Immich)
+Version: 6.2.0
+Libs: -L${libdir} -ljpeg
+Cflags: -I${includedir}
+PC
+    fi
+    if [ ! -e /usr/local/lib/libjpeg.so.62 ] || [ "$(pkg-config --variable=libdir libjpeg)" != "/usr/local/lib" ]; then
+        echo "ERROR: jpegli is not installed as /usr/local/lib/libjpeg.so.62 / libjpeg.pc." >&2
+        exit 1
+    fi
 
     make clean
     remove_build_folder "$SOURCE"
@@ -671,7 +699,8 @@ build_libvips () {
     if ! needs_recompile "libvips" "$LIBVIPS_REVISION" \
         && compgen -G "/usr/local/lib/vips-modules-*/vips-jxl.so" > /dev/null \
         && compgen -G "/usr/local/lib/vips-modules-*/vips-magick.so" > /dev/null \
-        && /usr/local/bin/vips --vips-config 2>/dev/null | grep -q "RAW load with libraw.*: true"; then
+        && /usr/local/bin/vips --vips-config 2>/dev/null | grep -q "RAW load with libraw.*: true" \
+        && { [ ! -e /usr/local/lib/libjpeg.so.62 ] || ldd /usr/local/lib/libvips.so.42 | grep -q "libjpeg.so.62"; }; then
         echo "libvips is already at revision $LIBVIPS_REVISION, skipping build."
         return 0
     fi
@@ -696,6 +725,10 @@ build_libvips () {
             exit 1
         fi
     done
+    if [ -e /usr/local/lib/libjpeg.so.62 ] && ! grep -q "/usr/local/lib/libjpeg.so" build/build.ninja; then
+        echo "ERROR: jpegli is installed but libvips would link a different libjpeg (header/library ABI mismatch)." >&2
+        exit 1
+    fi
     cd build
     ninja install
     ldconfig /usr/local/lib
