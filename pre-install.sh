@@ -19,6 +19,11 @@ set_common_variables () {
     LD_LIBRARY_PATH=/usr/local/lib
     # pct exec / minimal root shells have no /usr/local/bin, where mise, magick and vips land
     PATH="/usr/local/sbin:/usr/local/bin:$PATH"
+    # Sources are cloned as $USER_TO_RUN but patched/submodule-updated as root: without this,
+    # git aborts with "detected dubious ownership". Scoped to this script (env, not ~/.gitconfig).
+    GIT_CONFIG_COUNT=1
+    GIT_CONFIG_KEY_0=safe.directory
+    GIT_CONFIG_VALUE_0='*'
     LD_RUN_PATH=/usr/local/lib
     REVISION_FILE=/root/.immich_library_revisions
     set_user_to_run
