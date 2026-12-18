@@ -793,7 +793,17 @@ build_image_magick () {
     make install
     ldconfig /usr/local/lib
 
-    ldd "$(which magick)" | grep libraw
+    # --with-modules: libraw/libjxl are linked by the coder modules, not by the magick binary
+    local coders
+    coders="$(ls -d /usr/local/lib/ImageMagick-7*/modules-*/coders | tail -1)"
+    if ! ldd "$coders/dng.so" | grep -q libraw_r; then
+        echo "ERROR: ImageMagick dng coder is not linked against libraw_r." >&2
+        exit 1
+    fi
+    if pkg-config --exists libjxl && ! ldd "$coders/jxl.so" | grep -q "libjxl.so.$(pkg-config --modversion libjxl | cut -d. -f1,2)"; then
+        echo "ERROR: ImageMagick jxl coder does not link the installed libjxl $(pkg-config --modversion libjxl)." >&2
+        exit 1
+    fi
     if ! pkg-config --exists MagickCore-7.Q16HDRI; then
         echo "ERROR: ImageMagick was built but pkg-config cannot find MagickCore-7.Q16HDRI." >&2
         exit 1
