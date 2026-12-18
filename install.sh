@@ -520,7 +520,7 @@ generate_build_lock () {
 
     REPO_URL_BASE_IMG="https://github.com/immich-app/base-images"
 
-    tag=$(grep -oP '(?<=immich-app/base-server-dev:)[0-9]+' "$INSTALL_DIR_src/server/Dockerfile" 2>/dev/null || echo "")
+    tag=$(grep -oP '(?<=immich-app/base-server-dev:)[0-9]+' "$INSTALL_DIR_src/server/Dockerfile" 2>/dev/null | head -1 || echo "")
 
     if [[ -z "$tag" ]]; then
         echo "WARNING: Could not extract base-server-dev tag from server/Dockerfile. Trying 'main'..."
