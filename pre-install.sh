@@ -664,6 +664,12 @@ build_libraw() {
     safe_git_checkout "https://github.com/libraw/libraw.git" "$SOURCE" "$LIBRAW_REVISION"
 
     cd "$SOURCE"
+    # Without an install-sh here, autoconf searches ../.. for an aux dir and picks this repo
+    # (it accepts "install.sh"), so libtoolize writes ltmain.sh there and automake fails with
+    # "required file './ltmain.sh' not found". Seed install-sh to keep the aux dir in-tree.
+    if [ ! -e install-sh ]; then
+        cp "$(ls -d /usr/share/automake-*/ | sort -V | tail -1)install-sh" ./install-sh
+    fi
     autoreconf --install
 
     mkdir -p build
