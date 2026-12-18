@@ -17,6 +17,8 @@ set_common_variables () {
     BASE_IMG_REPO_DIR=$SCRIPT_DIR/base-images
     SOURCE_DIR=$SCRIPT_DIR/image-source
     LD_LIBRARY_PATH=/usr/local/lib
+    # pct exec / minimal root shells have no /usr/local/bin, where mise, magick and vips land
+    PATH="/usr/local/sbin:/usr/local/bin:$PATH"
     LD_RUN_PATH=/usr/local/lib
     REVISION_FILE=/root/.immich_library_revisions
     set_user_to_run
