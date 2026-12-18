@@ -111,19 +111,30 @@ review_install_information () {
 # -------------------
 
 install_node () {
-    if ! command -v node &> /dev/null; then
-        echo "ERROR: Node.js is not installed."
-        echo "Installing Node.js for current user"
-        curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
-        \. "$HOME/.nvm/nvm.sh"
-        NVM_NODEJS_ORG_MIRROR=$PROXY_NPM_DIST
-        nvm install 24
-        echo "Finish installing Node.js 24"
+    # Node version the release is built for (.nvmrc: 24.x for Immich v3, 26.x for v4)
+    local NODE_VERSION="24"
+    if [[ -f "$INSTALL_DIR_src/.nvmrc" ]]; then
+        NODE_VERSION="$(tr -d '[:space:]v' < "$INSTALL_DIR_src/.nvmrc")"
     fi
 
-    # Source nvm in case it's a fresh shell
+    # pct exec / systemd do not load nvm: source it instead of trusting "command -v node"
     export NVM_DIR="$HOME/.nvm"
-    [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
+    if [ ! -s "$NVM_DIR/nvm.sh" ]; then
+        echo "Installing nvm for current user"
+        curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
+    fi
+    # nvm.sh is not "set -u" safe
+    set +u
+    \. "$NVM_DIR/nvm.sh"
+    if [ -n "${PROXY_NPM_DIST:-}" ]; then
+        export NVM_NODEJS_ORG_MIRROR=$PROXY_NPM_DIST
+    fi
+    nvm install "$NODE_VERSION"
+    nvm use "$NODE_VERSION"
+    # Pin a concrete version: an "lts/*" default drifts to a newer, uninstalled major
+    # and the services then fail with "exec: node: not found" (start.sh uses the default).
+    nvm alias default "$(nvm current)"
+    set -u
 
     # Get required pnpm version from source package.json if available
     local PNPM_VERSION="11"
@@ -135,16 +146,10 @@ install_node () {
         fi
     fi
 
-    if ! command -v pnpm &> /dev/null; then
+    # Global npm packages are per Node version under nvm, so a new Node has no pnpm yet
+    if ! command -v pnpm &> /dev/null || [[ "$(pnpm -v 2>/dev/null)" != "$PNPM_VERSION"* ]]; then
         echo "Installing pnpm@${PNPM_VERSION}"
         npm install -g "pnpm@${PNPM_VERSION}"
-    else
-        local CURRENT_PNPM
-        CURRENT_PNPM="$(pnpm -v | cut -d. -f1)"
-        if [[ "$CURRENT_PNPM" -lt 10 ]]; then
-            echo "Upgrading pnpm to pnpm@${PNPM_VERSION}..."
-            npm install -g "pnpm@${PNPM_VERSION}"
-        fi
     fi
 
     # Allow pnpm build scripts without interactive prompts
@@ -155,6 +160,50 @@ install_node () {
     echo "node version: $(node -v)"
     echo "pnpm version: $(pnpm -v)"
     echo
+}
+
+
+# -------------------
+# Install Rust (Immich v4+: native/ addon @immich/native-core, built with napi-rs)
+# -------------------
+
+install_rust () {
+    if [[ ! -d "$INSTALL_DIR_src/native" ]]; then
+        echo "No native/ directory in this release, skipping Rust."
+        return 0
+    fi
+
+    # Toolchain version from the root mise.toml ("rust = { version = ... }"), same as upstream's Dockerfile
+    local RUST_VERSION
+    RUST_VERSION="$(grep -oP '^rust = \{ version = "\K[0-9.]+' "$INSTALL_DIR_src/mise.toml" 2>/dev/null || true)"
+    if [[ -z "$RUST_VERSION" ]]; then
+        RUST_VERSION="$(grep -oP '^channel = "\K[^"]+' "$INSTALL_DIR_src/native/crates/native_core_ffi/rust-toolchain.toml" 2>/dev/null || echo stable)"
+    fi
+
+    export CARGO_HOME="$HOME/.cargo"
+    export RUSTUP_HOME="$HOME/.rustup"
+    export PATH="$CARGO_HOME/bin:$PATH"
+
+    if ! command -v rustup &> /dev/null; then
+        echo "Installing rustup with Rust $RUST_VERSION"
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION"
+    fi
+    rustup toolchain install "$RUST_VERSION" --profile minimal
+    # Ignore rust-toolchain.toml files (native_core_ffi lists Android/iOS/Windows targets)
+    export RUSTUP_TOOLCHAIN="$RUST_VERSION"
+
+    if ! command -v nasm &> /dev/null; then
+        echo "ERROR: nasm is not installed (needed by rav1d in the native addon). Run pre-install.sh as root."
+        exit 1
+    fi
+    if ! pkg-config --atleast-version=8.19 vips; then
+        echo "ERROR: libvips >= 8.19 is required by Immich $REPO_TAG (found: $(pkg-config --modversion vips 2>/dev/null || echo none))."
+        echo "Run pre-install.sh as root first."
+        exit 1
+    fi
+
+    echo "rustc: $(rustc --version)"
 }
 
 
@@ -299,6 +348,7 @@ mise_local_override() {
 disable_tools = [
   "flutter",
   "java",
+  "rust",
   "opentofu",
   "terragrunt"
 ]
@@ -331,25 +381,50 @@ install_immich_web_server_pnpm () {
     # Install dependencies
     pnpm install --frozen-lockfile
 
-    # --- Phase 1: Build base SDKs & server ---
+    # --- Phase 1: Build base SDKs, native addon & server ---
     pnpm --filter @immich/sdk build
     pnpm --filter @immich/plugin-sdk build
 
-    export SHARP_IGNORE_GLOBAL_LIBVIPS=true
+    # Immich v4: image processing moved from sharp to a Rust addon that links the
+    # system libvips (>= 8.19) through pkg-config. It must exist before the server build.
+    if [[ -f native/crates/native_core_node/package.json ]]; then
+        echo "Building native addon (@immich/native-core)..."
+        pnpm --filter @immich/native-core build
+        if ! compgen -G "native/crates/native_core_node/dist/*.node" > /dev/null; then
+            echo "ERROR: native addon build produced no .node file"
+            exit 1
+        fi
+    fi
+
+    local USES_SHARP=false
+    if jq -e '.dependencies.sharp' server/package.json > /dev/null; then
+        USES_SHARP=true
+    fi
+
+    if [[ "$USES_SHARP" == true ]]; then
+        export SHARP_IGNORE_GLOBAL_LIBVIPS=true
+    fi
     pnpm --filter immich build
     unset SHARP_IGNORE_GLOBAL_LIBVIPS
 
-    # --- Phase 2: Deploy server with system libvips ---
-    export SHARP_FORCE_GLOBAL_LIBVIPS=true
-
-    # Deploy server component
+    # --- Phase 2: Deploy server ---
     pnpm --filter immich --prod --frozen-lockfile --no-optional deploy "$INSTALL_DIR_app"
 
-    # Rebuild sharp in the deployed directory against system libvips
-    echo "Building Sharp against system libvips..."
-    pnpm --config.verify-deps-before-run=false --dir "$INSTALL_DIR_app/node_modules/sharp" exec npm run build
+    if [[ "$USES_SHARP" == true ]]; then
+        # Immich <= v3: rebuild sharp in the deployed directory against system libvips
+        echo "Building Sharp against system libvips..."
+        SHARP_FORCE_GLOBAL_LIBVIPS=true pnpm --config.verify-deps-before-run=false --dir "$INSTALL_DIR_app/node_modules/sharp" exec npm run build
+    fi
 
-    unset SHARP_FORCE_GLOBAL_LIBVIPS
+    if [[ -f native/crates/native_core_node/package.json ]]; then
+        # Load the deployed addon once: fails here (not at service start) on a libvips/ABI problem
+        local addon_dir="$INSTALL_DIR_app/node_modules/@immich/native-core"
+        if ! compgen -G "$addon_dir/dist/*.node" > /dev/null; then
+            echo "ERROR: @immich/native-core was not deployed with its .node binary ($addon_dir/dist)"
+            exit 1
+        fi
+        node --input-type=module -e "const m = await import('$addon_dir/dist/index.js'); console.log('native-core loaded, exports:', Object.keys(m).length)"
+    fi
 
     # --- Phase 3: Build Web UI & CLI ---
     pnpm --filter immich-web build
@@ -697,13 +772,14 @@ PYEOF
 
 replace_usr_src () {
     cd "$INSTALL_DIR_app"
-    grep -Rl /usr/src | xargs -n1 sed -i -e "s@/usr/src@$INSTALL_DIR@g"
+    # Never sed native binaries (*.node, e.g. the v4 Rust addon): a different-length string corrupts them
+    grep -Rl --exclude='*.node' --exclude='*.so*' /usr/src | xargs -r -n1 sed -i -e "s@/usr/src@$INSTALL_DIR@g"
     ln -sf "$INSTALL_DIR_app/resources" "$INSTALL_DIR/"
     mkdir -p "$INSTALL_DIR/cache"
 
     sed -i -e "s@\"/cache\"@\"$INSTALL_DIR/cache\"@g" "$INSTALL_DIR_ml/immich_ml/config.py"
 
-    grep -RlE "\"/build\"|'/build'" | xargs -n1 sed -i \
+    grep -RlE --exclude='*.node' --exclude='*.so*' "\"/build\"|'/build'" | xargs -r -n1 sed -i \
         -e "s@\"/build\"@\"$INSTALL_DIR_app\"@g" \
         -e "s@'/build'@'$INSTALL_DIR_app'@g"
 }
@@ -872,12 +948,17 @@ load_environment_variables
 set_common_variables
 review_install_information
 
+# Check out the source and verify the toolchain/libraries it needs (Node from .nvmrc,
+# Rust + libvips >= 8.19 for v4) BEFORE the old app is deleted: a missing dependency
+# then aborts with the previous install still intact.
+mkdir -p "$INSTALL_DIR"
+safe_git_checkout "$REPO_URL" "$INSTALL_DIR_src" "$REPO_TAG"
 install_node
+install_rust
 review_dependency
 enable_maintenance_mode
 clean_previous_build
 create_folders
-safe_git_checkout "$REPO_URL" "$INSTALL_DIR_src" "$REPO_TAG"
 mise_local_override
 git_patch
 install_immich_web_server_pnpm

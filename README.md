@@ -358,6 +358,7 @@ Additionally, for LXC with CUDA or other GPU Transcoding support enabled, one ne
 The Immich server instance is designed to be stateless, meaning that deleting the instance, i.e. the `INSTALL_DIR/app` folder, (NOT DATABASE OR OTHER STATEFUL THINGS) will not break anything. 
 Thus, to upgrade the current Immich instance, all one needs to do is essentially install the latest Immich.
 
+- **v4.0.0 (from v3.x):** re-run `pre-install.sh` as root **before** `install.sh`. v4 replaces sharp with a Rust addon (`@immich/native-core`) that links the system libvips and needs **libvips >= 8.19**, so `pre-install.sh` now builds libvips 8.19 + the new libultrahdr, rebuilds libjxl 0.13 / libheif / libraw / ImageMagick / jpegli at the base-images revision matching `REPO_TAG`, installs `nasm` and switches to `jellyfin-ffmpeg8`. `install.sh` then installs Node 26 (from the release's `.nvmrc`, pinned as nvm default) and a Rust toolchain (`~/.rustup`, version from `mise.toml`) for the `immich` user. PostgreSQL 14-18 stay supported (PG 19 is only the new Docker default); VectorChord 1.1.1 and pgvector 0.7+ are fine. `MACHINE_LEARNING_MODEL_REVISION` now defaults to `v2`; v2 mobile apps no longer work with a v4 server. See https://immich.app/blog/v4-migration.
 - **v1.133.0+ Breaking Changes:** If upgrading to v1.133.0 or later, ensure you're upgrading from at least v1.107.2 or later. If you're on an older version, upgrade to v1.107.2 first and ensure Immich starts successfully before continuing.
 
 First thing to do is to stop the old instance.
